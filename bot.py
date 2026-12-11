@@ -11,6 +11,7 @@ SHEET_ID = os.getenv("SHEET_ID")
 GOOGLE_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 GROQ_KEY = os.getenv("GROQ_API_KEY", "")
+GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
 
 creds = Credentials.from_service_account_info(json.loads(GOOGLE_JSON), scopes=["https://www.googleapis.com/auth/spreadsheets"])
 client = gspread.authorize(creds)
@@ -23,9 +24,11 @@ def parse_price(s):
     nums = re.findall(r'\d+', str(s).replace(',', ''))
     return int(nums[0]) if nums else 999999999
 
-# ===== Groq - ذكاء اصطناعي سريع =====
+# ===== Groq - الموديل الأثبت =====
 def groq_clean_chunk(chunk, supplier):
-    if not GROQ_KEY: return None
+    if not GROQ_KEY:
+        print("GROQ_KEY missing")
+        return None
     prompt = f"""انت خبير قراءة قوائم أسعار أدوية في السودان.
 المورد: {supplier}
 النص التالي من PDF وقد يكون ملخبط في العربي أو مقلوب.
@@ -39,7 +42,7 @@ def groq_clean_chunk(chunk, supplier):
     try:
         url = "https://api.groq.com/openai/v1/chat/completions"
         payload = json.dumps({
-            "model": "llama-3.3-70b-versatile",
+            "model": "llama-3.1-8b-instant",
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.1,
             "max_tokens": 4000
@@ -48,6 +51,7 @@ def groq_clean_chunk(chunk, supplier):
         with urllib.request.urlopen(req, timeout=60) as resp:
             res = json.loads(resp.read().decode())
             text = res["choices"][0]["message"]["content"]
+            print(f"Groq raw: {text[:500]}")
             items = []
             for line in text.split("\n"):
                 line = line.strip().replace("*","").replace("**","")
@@ -58,27 +62,31 @@ def groq_clean_chunk(chunk, supplier):
                 trade, sci, pack, price, company, expiry = parts[:6]
                 price = re.sub(r'[^0-9]', '', price)
                 if not trade or not price or len(trade) < 2: continue
-                # تجاهل الترويسات
                 if "الاسم" in trade or "trade" in trade.lower(): continue
+                if "قائمة" in trade or "اسعار" in trade: continue
                 items.append([trade, sci, pack, price, company or supplier, supplier, expiry])
             return items
     except Exception as e:
         print(f"Groq error: {e}")
+        try:
+            import urllib.error
+            if isinstance(e, urllib.error.HTTPError):
+                print(f"Groq body: {e.read().decode()}")
+        except: pass
         return None
 
 def clean_with_groq(all_text, supplier):
-    # نقسم الملف الكبير لأجزاء صغيرة عشان الذكاء الاصطناعي يقراهو صح
     chunks = []
     cur = ""
     for line in all_text.split("\n"):
-        if len(cur) + len(line) > 6000:
+        if len(cur) + len(line) > 5000:
             chunks.append(cur); cur = line + "\n"
         else:
             cur += line + "\n"
     if cur: chunks.append(cur)
     all_items = []
     for i, ch in enumerate(chunks):
-        print(f"Groq chunk {i+1}/{len(chunks)}")
+        print(f"Groq chunk {i+1}/{len(chunks)} len={len(ch)}")
         items = groq_clean_chunk(ch, supplier)
         if items: all_items.extend(items)
     return all_items
@@ -100,7 +108,7 @@ def delete_old_supplier(supplier):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_admin(update.effective_user.id):
-        await update.message.reply_text(f"أهلاً يا أدمن 👑\nID بتاعك: {update.effective_user.id}\n\nالبوت هسي مربوط بـ Groq - ذكاء اصطناعي سريع ⚡\nبيقرا الملفات الكبيرة وحتى الصور.\n\nارسل PDF وحأقراهو وأنظمو ليك، وانت توافق قبل الرفع.")
+        await update.message.reply_text(f"أهلاً يا أدمن 👑\nID بتاعك: {update.effective_user.id}\n\nالبوت هسي مربوط بـ Groq - ذكاء اصطناعي سريع ⚡\nبيقرا الملفات الكبيرة.\n\nارسل PDF وحأقراهو وأنظمو ليك، وانت توافق قبل الرفع.")
     else:
         await update.message.reply_text("أهلاً بيك في بوت مقارنة أسعار الأدوية 💊\n\nاكتب اسم الدواء (تجاري أو علمي).\n\nمثال: بنادول")
 
@@ -180,6 +188,7 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for page in pdf.pages:
                 t = page.extract_text() or ""
                 all_text += t + "\n"
+        print(f"PDF text len: {len(all_text)}")
         if not all_text.strip():
             await update.message.reply_text("الملف ده كلو صور، ما فيهو نص 😔\nحنجرب طريقة الصور في الخطوة الجاية، هسي جرب ملف فيهو نص.")
             return
