@@ -1,20 +1,27 @@
-import os, json, logging, re, io, urllib.request, base64
+import os, json, logging, re, io, urllib.request, base64, sys
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 from google.oauth2.service_account import Credentials
 import gspread
 import pdfplumber
-import fitz
+try:
+    import pymupdf as fitz
+except:
+    import fitz
 from PIL import Image, ImageEnhance
 
 logging.basicConfig(level=logging.INFO)
+def log(msg):
+    print(msg, flush=True)
+
 TOKEN = os.getenv("BOT_TOKEN")
 SHEET_ID = os.getenv("SHEET_ID")
 GOOGLE_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 GROQ_KEY = os.getenv("GROQ_API_KEY", "")
+GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
 OPENROUTER_KEY = os.getenv("OPENROUTER_KEY", "")
-OCR_KEY = os.getenv("OCR_SPACE_KEY", "helloworld") # مجاني - ممكن تخليه helloworld
+OCR_KEY = os.getenv("OCR_SPACE_KEY", "helloworld")
 
 creds = Credentials.from_service_account_info(json.loads(GOOGLE_JSON), scopes=["https://www.googleapis.com/auth/spreadsheets"])
 client = gspread.authorize(creds)
@@ -26,19 +33,15 @@ def parse_price(s):
     nums = re.findall(r'\d+', str(s).replace(',', ''))
     return int(nums[0]) if nums else 999999999
 
-# ===== 1 - تحسين الصورة - توضيح الكتابة =====
 def enhance_image(img_bytes):
-    img = Image.open(io.BytesIO(img_bytes)).convert("L") # أبيض وأسود
-    img = img.resize((img.width*2, img.height*2)) # تكبير 2x
-    img = ImageEnhance.Contrast(img).enhance(1.8) # زيادة التباين
-    img = ImageEnhance.Sharpness(img).enhance(2.0) # توضيح الحواف
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
+    img = Image.open(io.BytesIO(img_bytes)).convert("L")
+    img = img.resize((img.width*2, img.height*2))
+    img = ImageEnhance.Contrast(img).enhance(1.8)
+    img = ImageEnhance.Sharpness(img).enhance(2.0)
+    buf = io.BytesIO(); img.save(buf, format="PNG")
     return buf.getvalue()
 
-# ===== 2 - OCR - موقع بيقرا الكتابة من الصور =====
 def call_ocr(img_bytes):
-    # OCR.Space مجاني
     import urllib.parse
     b64 = base64.b64encode(img_bytes).decode()
     data = urllib.parse.urlencode({"apikey": OCR_KEY, "base64Image": f"data:image/png;base64,{b64}", "language": "ara", "isOverlayRequired": False, "OCREngine": 2}).encode()
@@ -50,7 +53,6 @@ def call_ocr(img_bytes):
             txt += r.get("ParsedText", "") + "\n"
         return txt
 
-# ===== 3 - Vision - العقل يشوف الصورة بعينو =====
 def call_vision(img_b64, supplier):
     url = "https://openrouter.ai/api/v1/chat/completions"
     prompt = f"""انت خبير قراءة قوائم أسعار أدوية في السودان. المورد: {supplier}
@@ -58,7 +60,7 @@ def call_vision(img_b64, supplier):
 الاسم التجاري | الاسم العلمي | العبوة | السعر | الشركة | تاريخ الانتهاء
 السعر رقم فقط، بدون شرح.
 """
-    payload = json.dumps({"model": "google/gemini-flash-1.5", "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}}]}], "temperature": 0.1, "max_tokens": 6000}).encode()
+    payload = json.dumps({"model": "google/gemma-3-27b-it:free", "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}}]}], "temperature": 0.1, "max_tokens": 6000}).encode()
     req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json", "Authorization": f"Bearer {OPENROUTER_KEY}"})
     with urllib.request.urlopen(req, timeout=120) as resp:
         res = json.loads(resp.read().decode())
@@ -66,7 +68,7 @@ def call_vision(img_b64, supplier):
 
 def call_openrouter_text(prompt):
     url = "https://openrouter.ai/api/v1/chat/completions"
-    payload = json.dumps({"model": "deepseek/deepseek-chat-v3-0324:free", "messages": [{"role": "user", "content": prompt}], "temperature": 0.1, "max_tokens": 6000}).encode()
+    payload = json.dumps({"model": "meta-llama-3.3-70b-instruct:free", "messages": [{"role": "user", "content": prompt}], "temperature": 0.1, "max_tokens": 6000}).encode()
     req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json", "Authorization": f"Bearer {OPENROUTER_KEY}"})
     with urllib.request.urlopen(req, timeout=90) as resp:
         res = json.loads(resp.read().decode())
@@ -80,17 +82,33 @@ def call_groq(prompt):
         res = json.loads(resp.read().decode())
         return res["choices"][0]["message"]["content"]
 
+def call_gemini(prompt):
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={GEMINI_KEY}"
+    data = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode()
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=90) as resp:
+        res = json.loads(resp.read().decode())
+        return res["candidates"][0]["content"]["parts"][0]["text"]
+
 def call_ai_text(prompt):
     if OPENROUTER_KEY:
         try:
             t = call_openrouter_text(prompt)
+            log(f"OpenRouter OK: {t[:200]}")
             if t and "|" in t: return t
-        except Exception as e: print(f"OpenRouter error: {e}")
+        except Exception as e: log(f"OpenRouter error: {e}")
     if GROQ_KEY:
         try:
             t = call_groq(prompt)
+            log(f"Groq OK: {t[:200]}")
             if t and "|" in t: return t
-        except Exception as e: print(f"Groq error: {e}")
+        except Exception as e: log(f"Groq error: {e}")
+    if GEMINI_KEY:
+        try:
+            t = call_gemini(prompt)
+            log(f"Gemini OK: {t[:200]}")
+            return t
+        except Exception as e: log(f"Gemini error: {e}")
     return None
 
 def parse_ai_text(text, supplier):
@@ -136,11 +154,11 @@ def delete_old_supplier(supplier):
             if len(r) > 5 and r[5].strip() == supplier.strip(): to_delete.append(idx)
         for idx in reversed(to_delete): sheet.delete_rows(idx)
         return len(to_delete)
-    except Exception as e: print(f"delete error: {e}"); return 0
+    except Exception as e: log(f"delete error: {e}"); return 0
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_admin(update.effective_user.id):
-        await update.message.reply_text(f"أهلاً يا أدمن 👑\n\nالبوت بيقرا كل حاجة ⚡\nنص + تحسين صور + OCR + Vision\n\nارسل أي PDF - نص أو صور أو كتابة مشوشة - وحأقراهو.")
+        await update.message.reply_text(f"أهلاً يا أدمن 👑\n\nالبوت بيقرا كل حاجة ⚡\nنص + تحسين صور + OCR + Vision\nOpenRouter + Groq 70b + Gemini 2.0\n\nارسل أي PDF - نص أو صور - وحأقراهو.")
     else:
         await update.message.reply_text("أهلاً بيك في بوت مقارنة أسعار الأدوية 💊\n\nاكتب اسم الدواء.\nمثال: بنادول")
 
@@ -197,43 +215,42 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
         all_text = ""
         with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
             for page in pdf.pages: all_text += (page.extract_text() or "") + "\n"
-        print(f"PDF text len: {len(all_text)}")
+        log(f"PDF text len: {len(all_text)}")
         items = []
         if len(all_text.strip()) > 500:
-            print("Mode: TEXT"); items = clean_text_with_ai(all_text, supplier)
+            log("Mode: TEXT"); items = clean_text_with_ai(all_text, supplier)
         else:
-            print("Mode: IMAGE - Enhance + OCR + Vision")
+            log("Mode: IMAGE - Enhance + OCR + Vision")
             await update.message.reply_text("الملف صور، حأحسن الصور وأقراها بـ OCR و Vision 👀...")
             doc_pdf = fitz.open(stream=pdf_bytes, filetype="pdf")
             for page_num, page in enumerate(doc_pdf):
                 if page_num >= 20: break
                 pix = page.get_pixmap(dpi=250)
                 raw_img = pix.tobytes("png")
-                enhanced = enhance_image(raw_img) # 1 - تحسين الصورة
-                print(f"Page {page_num+1}: enhanced")
-                # 2 - جرب OCR أول
+                enhanced = enhance_image(raw_img)
+                log(f"Page {page_num+1}: enhanced")
                 ocr_text = ""
                 try:
                     ocr_text = call_ocr(enhanced)
-                    print(f"OCR page {page_num+1} len: {len(ocr_text)}")
-                except Exception as e: print(f"OCR error: {e}")
+                    log(f"OCR page {page_num+1} len: {len(ocr_text)}")
+                except Exception as e: log(f"OCR error: {e}")
                 page_items = []
                 if len(ocr_text.strip()) > 100:
                     page_items = clean_text_with_ai(ocr_text, supplier)
-                    print(f"OCR items: {len(page_items)}")
-                # 3 - لو OCR ما قرا كويس، جرب Vision
+                    log(f"OCR items: {len(page_items)}")
                 if len(page_items) < 3:
-                    print(f"Page {page_num+1}: OCR ضعيف، نجرب Vision")
+                    log(f"Page {page_num+1}: OCR ضعيف، نجرب Vision")
                     try:
                         b64 = base64.b64encode(enhanced).decode()
                         v_text = call_vision(b64, supplier)
+                        log(f"Vision raw: {v_text[:300]}")
                         v_items = parse_ai_text(v_text, supplier)
-                        print(f"Vision items: {len(v_items)}")
+                        log(f"Vision items: {len(v_items)}")
                         page_items.extend(v_items)
-                    except Exception as e: print(f"Vision error: {e}")
+                    except Exception as e: log(f"Vision error: {e}")
                 items.extend(page_items)
         if not items:
-            await update.message.reply_text("ما قدرت أقرا الملف بكل الطرق 😔\nصور لي Logs")
+            await update.message.reply_text("ما قدرت أقرا الملف بكل الطرق 😔\nصور لي Logs - سطر Vision error")
             return
         pending_data[update.effective_user.id] = {"items": items, "supplier": supplier}
         preview = "\n".join([f"💊 {t} | 🧪 {s} | 📦 {p} | 💰 {pr}" for t,s,p,pr,c,_,_ in items[:15]])
@@ -249,4 +266,4 @@ if __name__ == "__main__":
     app.add_handler(MessageHandler(filters.PHOTO, photo))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, search))
-    app.run_polling()
+    app.run_polling(drop_pending_updates=True)
