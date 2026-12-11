@@ -11,11 +11,15 @@ logging.basicConfig(level=logging.INFO)
 TOKEN = os.getenv("BOT_TOKEN")
 SHEET_ID = os.getenv("SHEET_ID")
 GOOGLE_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 
 creds = Credentials.from_service_account_info(json.loads(GOOGLE_JSON), scopes=["https://www.googleapis.com/auth/spreadsheets"])
 client = gspread.authorize(creds)
 sheet = client.open_by_key(SHEET_ID).sheet1
 pending_data = {}
+
+def is_admin(user_id):
+    return user_id == ADMIN_ID
 
 def parse_price(s):
     nums = re.findall(r'\d+', str(s).replace(',', ''))
@@ -31,6 +35,19 @@ def fix_arabic(text):
             return text
     return text
 
+# كلمات ما تعتبر شركة أبداً
+IGNORED_COMPANY = ["قائمة", "اسعار", "الاسعار", "price", "list", "السودان", "قائمة للاسعار", "للاسعار", "total", "المجموع", "page", "صفحة"]
+
+def is_company_line(line):
+    low = line.lower().strip()
+    for w in IGNORED_COMPANY:
+        if w in low:
+            return False
+    if not any(ch.isdigit() for ch in line) and 2 < len(line) < 40 and len(line.split()) <= 3:
+        if not re.match(r'^([A-Z]\s+)+[A-Z]$', line):
+            return True
+    return False
+
 def parse_pdf_generic(text_all):
     results = []
     blocks = re.split(r'\n\s*\n', text_all)
@@ -41,18 +58,21 @@ def parse_pdf_generic(text_all):
         if not lines:
             continue
         current_company = ""
-        if lines and not any(ch.isdigit() for ch in lines[0]) and 2 < len(lines[0]) < 40:
-            if not re.match(r'^([A-Z]\s+)+[A-Z]$', lines[0]):
-                current_company = fix_arabic(lines[0])
-                lines = lines[1:]
+        # أول سطر لو شركة
+        if lines and is_company_line(lines[0]):
+            current_company = fix_arabic(lines[0])
+            lines = lines[1:]
         for line in lines:
             if re.match(r'^\d+\s*/\s*\d+$', line): continue
             if "page" in line.lower() and len(line) < 20: continue
             if line.lower().startswith("total"): continue
-            if not any(ch.isdigit() for ch in line) and 2 < len(line) < 40 and len(line.split()) <= 3:
-                if not re.match(r'^([A-Z]\s+)+[A-Z]$', line):
-                    current_company = fix_arabic(line)
-                    continue
+            # تجاهل ترويسة قائمة الاسعار
+            low = line.lower()
+            if "قائمة" in low or "قائمة للاسعار" in low or "price list" in low:
+                continue
+            if is_company_line(line):
+                current_company = fix_arabic(line)
+                continue
             date_m = re.search(r'(\d{4}/\d{2}/\d{2})', line)
             expiry = date_m.group(1) if date_m else ""
             line2 = re.sub(r'\d{4}/\d{2}/\d{2}', '', line).strip()
@@ -104,7 +124,10 @@ def delete_old_supplier(supplier):
         return 0
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("أهلاً بيك في بوت مقارنة أسعار الأدوية 💊\n\nاكتب اسم الدواء (تجاري أو علمي، عربي أو إنجليزي).\n\nمثال: بنادول\nمثال لمورد واحد: بنادول @ الوالي\n\nعشان ترفع برايس جديد: ارسل ملف PDF هنا.")
+    if is_admin(update.effective_user.id):
+        await update.message.reply_text(f"أهلاً يا أدمن 👑\nID بتاعك: {update.effective_user.id}\n\nانت بس البتقدر ترفع PDF.\n\nللتفتيش: اكتب اسم الدواء\nلمورد واحد: بنادول @ الوالي\nللرفع: ارسل PDF هنا.")
+    else:
+        await update.message.reply_text("أهلاً بيك في بوت مقارنة أسعار الأدوية 💊\n\nاكتب اسم الدواء (تجاري أو علمي).\n\nمثال: بنادول\nمثال لمورد واحد: بنادول @ الوالي")
 
 async def search(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query_raw = update.message.text.strip()
@@ -112,23 +135,25 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if query.startswith("/"):
         return
     if query in ["نعم", "yes", "ايوا", "ايوه", "نعم ارفع"]:
+        if not is_admin(update.effective_user.id):
+            await update.message.reply_text("عذراً، الرفع للأدمن بس 🙏")
+            return
         data = pending_data.get(update.effective_user.id)
         if not data:
             await update.message.reply_text("ما في ملف معلق، ارسل PDF أول.")
             return
         items = data["items"]; supplier = data["supplier"]
-        await update.message.reply_text(f"تمام، حأمسح القديم حق {supplier} وأرفع الجديد...")
+        await update.message.reply_text(f"تمام يا أدمن، حأمسح القديم حق {supplier} وأرفع الجديد...")
         deleted = delete_old_supplier(supplier)
-        await update.message.reply_text(f"مسحت {deleted} صنف قديم من {supplier}، وحأرفع {len(items)} صنف جديد...")
         try:
             rows_to_add = []
             for trade, sci, pack, price, company, _, expiry in items:
-                if not company:
+                if not company or "قائمة" in company:
                     company = supplier
                 rows_to_add.append([trade, sci, pack, price, company, supplier, expiry])
             for k in range(0, len(rows_to_add), 100):
                 sheet.append_rows(rows_to_add[k:k+100])
-            await update.message.reply_text(f"تم ✅ رفعت {len(rows_to_add)} صنف من {supplier} في الشيت.\nالقديم اتمسح والجديد اترفع.")
+            await update.message.reply_text(f"تم ✅ مسحت {deleted} قديم، ورفعت {len(rows_to_add)} صنف من {supplier}.")
         except Exception as e:
             await update.message.reply_text(f"ما قدرت أرفع: {e}")
         pending_data.pop(update.effective_user.id, None)
@@ -137,7 +162,6 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pending_data.pop(update.effective_user.id, None)
         await update.message.reply_text("تمام، لغيت الرفع.")
         return
-    # تفتيش: اسم دواء @ مورد
     drug_query = query
     supplier_filter = ""
     if "@" in query:
@@ -160,13 +184,10 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if match_drug and match_sup:
                 found.append(r)
         if not found:
-            await update.message.reply_text(f"ما لقيت '{query_raw}' 😔\nجرب الاسم التجاري أو العلمي.")
+            await update.message.reply_text(f"ما لقيت '{query_raw}' 😔")
             return
         found.sort(key=lambda r: parse_price(r[3] if len(r) > 3 else ""))
-        if supplier_filter:
-            msg = f"نتائج '{drug_query}' من {supplier_filter} 👇\n\n"
-        else:
-            msg = f"نتائج '{drug_query}' - من الأرخص للأغلى 👇\n\n"
+        msg = f"نتائج '{drug_query}' - من الأرخص للأغلى 👇\n\n" if not supplier_filter else f"نتائج '{drug_query}' من {supplier_filter} 👇\n\n"
         for r in found[:20]:
             trade = r[0] if len(r)>0 else ""
             sci = r[1] if len(r)>1 else ""
@@ -183,6 +204,9 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"حصل خطأ: {e}")
 
 async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("عذراً، رفع الملفات للأدمن بس 🙏\nانت تقدر تفتش بس، اكتب اسم الدواء.")
+        return
     doc = update.message.document
     if not doc or not doc.file_name.lower().endswith('.pdf'):
         await update.message.reply_text("ارسل ملف PDF بس 🙏")
