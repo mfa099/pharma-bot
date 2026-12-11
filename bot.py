@@ -4,6 +4,8 @@ from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, Con
 from google.oauth2.service_account import Credentials
 import gspread
 import pdfplumber
+import arabic_reshaper
+from bidi.algorithm import get_display
 
 logging.basicConfig(level=logging.INFO)
 TOKEN = os.getenv("BOT_TOKEN")
@@ -19,63 +21,76 @@ def parse_price(s):
     nums = re.findall(r'\d+', str(s).replace(',', ''))
     return int(nums[0]) if nums else 999999999
 
+def fix_arabic(text):
+    if not text:
+        return text
+    if any('\u0600' <= c <= '\u06FF' for c in text):
+        try:
+            return get_display(arabic_reshaper.reshape(text))
+        except:
+            return text
+    return text
+
 def parse_pdf_generic(text_all):
-    lines = [l.strip() for l in text_all.split("\n") if l.strip()]
-    results = []  # [تجاري, علمي, عبوة, سعر, شركة, مورد, صلاحية]
-    current_company = ""
-    for line in lines:
-        # شركة: سطر من غير أرقام وقصير
-        if not any(ch.isdigit() for ch in line) and len(line) < 30:
-            current_company = line
+    results = []
+    blocks = re.split(r'\n\s*\n', text_all)
+    if len(blocks) < 3:
+        blocks = [text_all]
+    for block in blocks:
+        lines = [l.strip() for l in block.split("\n") if l.strip()]
+        if not lines:
             continue
-        date_m = re.search(r'(\d{4}/\d{2}/\d{2})', line)
-        expiry = date_m.group(1) if date_m else ""
-        line2 = re.sub(r'\d{4}/\d{2}/\d{2}', '', line).strip()
-        price_m = re.findall(r'\d[\d,]*\.\d{2}|\d[\d,]+', line2)
-        if not price_m:
-            continue
-        price = price_m[-1].replace(',', '').split('.')[0]
-        # شيل رقم الترتيب والسعر من الاسم
-        rest = re.sub(r'^\d+\s*', '', line2)
-        rest = rest.replace(price_m[-1], '').strip()
-        if len(rest) < 3 or not price.isdigit():
-            continue
-        # فصل تجاري / علمي / عبوة
-        trade = rest
-        scientific = ""
-        pack = ""
-        # العبوة: كلمة فيها / زي /20Tabs أو /14Tabs
-        pack_m = re.search(r'/\s*\d+\s*\w+|/\d+Tabs|/\d+Cap|\d+\s*Tabs|\d+\s*Cap', rest)
-        if "/" in rest:
-            parts = rest.split("/", 1)
-            trade = parts[0].strip()
-            after_slash = parts[1].strip()
-            # بعد / : أول كلمتين عبوة، الباقي علمي
-            # مثال: 20Tabs Diclofenac Potassium 50 box
-            m = re.match(r'(\d+\s*\w+)\s+(.*)', after_slash)
-            if m:
-                pack = m.group(1)
-                # شيل box / vial / bottle من الآخر وخليها مع العبوة
-                sci = m.group(2).strip()
-                # لو آخر كلمة box/bottle/vial/syringe
-                unit_m = re.search(r'(box|bottle|vial|syringe|tube|amp|gel)\s*$', sci, re.I)
-                if unit_m:
-                    pack = f"{pack} - {unit_m.group(1)}"
-                    sci = re.sub(r'(box|bottle|vial|syringe|tube|amp|gel)\s*$', '', sci, flags=re.I).strip()
-                scientific = sci
+        current_company = ""
+        if lines and not any(ch.isdigit() for ch in lines[0]) and 2 < len(lines[0]) < 40:
+            if not re.match(r'^([A-Z]\s+)+[A-Z]$', lines[0]):
+                current_company = fix_arabic(lines[0])
+                lines = lines[1:]
+        for line in lines:
+            if re.match(r'^\d+\s*/\s*\d+$', line): continue
+            if "page" in line.lower() and len(line) < 20: continue
+            if line.lower().startswith("total"): continue
+            # شركة في النص
+            if not any(ch.isdigit() for ch in line) and 2 < len(line) < 40 and len(line.split()) <= 3:
+                if not re.match(r'^([A-Z]\s+)+[A-Z]$', line):
+                    current_company = fix_arabic(line)
+                    continue
+            date_m = re.search(r'(\d{4}/\d{2}/\d{2})', line)
+            expiry = date_m.group(1) if date_m else ""
+            line2 = re.sub(r'\d{4}/\d{2}/\d{2}', '', line).strip()
+            price_m = re.findall(r'\d[\d,]*\.\d{2}|\d[\d,]+', line2)
+            if not price_m:
+                continue
+            price = price_m[-1].replace(',', '').split('.')[0]
+            rest = re.sub(r'^\d+\s*', '', line2)
+            rest = rest.replace(price_m[-1], '').strip()
+            if len(rest) < 3 or not price.isdigit():
+                continue
+            trade = rest; scientific = ""; pack = ""
+            if "/" in rest:
+                parts = rest.split("/", 1)
+                trade = parts[0].strip()
+                after = parts[1].strip()
+                m = re.match(r'(\d+\s*\w+)\s+(.*)', after)
+                if m:
+                    pack = m.group(1)
+                    sci = m.group(2).strip()
+                    unit_m = re.search(r'(box|bottle|vial|syringe|tube|amp|gel)\s*$', sci, re.I)
+                    if unit_m:
+                        pack = f"{pack} - {unit_m.group(1)}"
+                        sci = re.sub(r'(box|bottle|vial|syringe|tube|amp|gel)\s*$', '', sci, flags=re.I).strip()
+                    scientific = sci
+                else:
+                    pack = after
             else:
-                pack = after_slash
-        else:
-            # ما فيهو / : التجاري أول كلمتين، الباقي علمي
-            words = rest.split()
-            if len(words) > 2:
-                trade = " ".join(words[:2])
-                scientific = " ".join(words[2:])
-        results.append([trade, scientific, pack, price, current_company, "", expiry])
+                words = rest.split()
+                if len(words) > 2:
+                    trade = " ".join(words[:2])
+                    scientific = " ".join(words[2:])
+            results.append([fix_arabic(trade), fix_arabic(scientific), fix_arabic(pack), price, current_company, "", expiry])
     return results
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("أهلاً بيك في بوت مقارنة أسعار الأدوية 💊\n\nاكتب اسم الدواء (تجاري أو علمي)، وحأجيب ليك كل الأسعار مرتبة من الأرخص للأغلى.\n\nمثال: بنادول أو Paracetamol\n\nعشان ترفع برايس جديد: ارسل ملف PDF هنا.")
+    await update.message.reply_text("أهلاً بيك في بوت مقارنة أسعار الأدوية 💊\n\nاكتب اسم الدواء (تجاري أو علمي، عربي أو إنجليزي)، وحأجيب ليك كل الأسعار مرتبة من الأرخص للأغلى.\n\nمثال: بنادول أو Paracetamol\n\nعشان ترفع برايس جديد: ارسل ملف PDF هنا.")
 
 async def search(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.message.text.strip().lower()
@@ -91,6 +106,8 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             rows_to_add = []
             for trade, sci, pack, price, company, _, expiry in items:
+                if not company:
+                    company = supplier
                 rows_to_add.append([trade, sci, pack, price, company, supplier, expiry])
             for k in range(0, len(rows_to_add), 100):
                 sheet.append_rows(rows_to_add[k:k+100])
@@ -105,7 +122,6 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     try:
         rows = sheet.get_all_values()[1:]
-        # نفتش في التجاري والعلمي
         found = [r for r in rows if r and (query in r[0].lower() or (len(r)>1 and query in r[1].lower()))]
         if not found:
             await update.message.reply_text(f"ما لقيت '{query}' 😔\nجرب الاسم التجاري أو العلمي.")
@@ -132,20 +148,23 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not doc or not doc.file_name.lower().endswith('.pdf'):
         await update.message.reply_text("ارسل ملف PDF بس 🙏")
         return
-    supplier = doc.file_name.replace('.pdf','').replace('.PDF','').strip()
+    supplier = fix_arabic(doc.file_name.replace('.pdf','').replace('.PDF','').strip())
+    # نضف اسم المورد من أرقام زي (1) 041029_
+    supplier = re.sub(r'^\(\d+\)\s*\d+_', '', supplier).strip()
     await update.message.reply_text(f"وصلني ملف {supplier}، بقرا فيهو... ⏳")
     try:
         f = await doc.get_file(); buf = io.BytesIO(); await f.download_to_memory(buf); buf.seek(0)
         all_text = ""
         with pdfplumber.open(buf) as pdf:
             for page in pdf.pages:
-                all_text += (page.extract_text() or "") + "\n"
+                t = page.extract_text() or ""
+                all_text += fix_arabic(t) + "\n"
         items = parse_pdf_generic(all_text)
         if not items:
             await update.message.reply_text("ما لقيت أسعار واضحة 😔")
             return
         pending_data[update.effective_user.id] = {"items": items, "supplier": supplier}
-        preview = "\n".join([f"{t} | {s} | {p} | {pr}" for t,s,p,pr,_,_,_ in items[:10]])
+        preview = "\n".join([f"{t} | {s} | {p} | {pr} | {c}" for t,s,p,pr,c,_,_ in items[:10]])
         await update.message.reply_text(f"لقيت {len(items)} صنف من {supplier}.\n\nأول 10:\n{preview}\n\nلو صح اكتب `نعم` عشان أرفع.")
     except Exception as e:
         await update.message.reply_text(f"ما قدرت أقرا الملف: {e}")
