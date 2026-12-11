@@ -1,4 +1,4 @@
-import os, json, logging, re, io, urllib.request, base64, urllib.parse, mimetypes
+import os, json, logging, re, io, urllib.request, base64
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 from google.oauth2.service_account import Credentials
@@ -25,13 +25,26 @@ sheet = client.open_by_key(SHEET_ID).sheet1
 pending_data = {}
 
 def is_admin(uid): return uid == ADMIN_ID
+
 def parse_price(s):
     nums = re.findall(r'\d+', str(s).replace(',', ''))
     return int(nums[0]) if nums else 999999999
 
+def fix_price(raw):
+    # "1,300.00" -> "1300" مش "130000"
+    # "29,500.00" -> "29500" مش "2950000"
+    s = str(raw).replace(",", "").strip()
+    if "." in s:
+        s = s.split(".")[0]
+    nums = re.findall(r'\d+', s)
+    if not nums: return ""
+    return nums[0]
+
+def is_arabic(text):
+    return any('\u0600' <= c <= '\u06FF' for c in text)
+
 # ===== 1 - OXR : بيقرا PDF نص وصور - مجاني بدون مفتاح =====
 def call_oxr(pdf_bytes):
-    # OXR Free API - متخصص في PDF
     boundary = "----OXRBoundary123"
     body = b""
     body += f"--{boundary}\r\n".encode()
@@ -46,17 +59,15 @@ def call_oxr(pdf_bytes):
     )
     with urllib.request.urlopen(req, timeout=120) as resp:
         res = json.loads(resp.read().decode())
-        # OXR بيرجع markdown أو text
         txt = ""
         if isinstance(res, dict):
-            # جرب كل الحقول الممكنة
             for k in ["markdown", "md", "text", "content", "result"]:
                 if k in res and isinstance(res[k], str): txt += res[k] + "\n"
             if "data" in res and isinstance(res["data"], dict):
                 for k in ["markdown", "md", "text"]:
                     if k in res["data"]: txt += str(res["data"][k]) + "\n"
             if not txt:
-                txt = json.dumps(res, ensure_ascii=False)[:10000]
+                txt = json.dumps(res, ensure_ascii=False)[:20000]
         log(f"OXR len: {len(txt)}")
         return txt
 
@@ -73,21 +84,19 @@ def enhance_image(img_bytes):
 def call_openrouter_free(prompt, img_b64=None):
     url = "https://openrouter.ai/api/v1/chat/completions"
     if img_b64:
-        # لو صورة - استخدم Nemotron Vision المجاني
         payload = json.dumps({
             "model": "nvidia/nemotron-3.5-super-vl:free",
             "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}}]}],
-            "temperature": 0.1, "max_tokens": 6000
+            "temperature": 0.1, "max_tokens": 12000
         }).encode()
     else:
-        # لو نص - استخدم الراوتر المجاني - بيختار أحسن موديل مجاني براهو
         payload = json.dumps({
             "model": "openrouter/free",
             "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.1, "max_tokens": 6000
+            "temperature": 0.1, "max_tokens": 12000
         }).encode()
     req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json", "Authorization": f"Bearer {OPENROUTER_KEY}"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    with urllib.request.urlopen(req, timeout=180) as resp:
         res = json.loads(resp.read().decode())
         return res["choices"][0]["message"]["content"]
 
@@ -100,32 +109,39 @@ def parse_ai_text(text, supplier):
         if len(parts) < 4: continue
         while len(parts) < 6: parts.append("")
         trade, sci, pack, price, company, expiry = parts[:6]
-        price = re.sub(r'[^0-9]', '', price)
+        price = fix_price(price)
         if not trade or not price or len(trade) < 2: continue
         if "الاسم" in trade or "trade" in trade.lower(): continue
         items.append([trade, sci, pack, price, company or supplier, supplier, expiry])
     return items
 
 def clean_with_ai(all_text, supplier):
+    # قسم النص - 8000 حرف عشان يقرا كل الصفحات
     chunks = []; cur = ""
     for line in all_text.split("\n"):
-        if len(cur) + len(line) > 4000: chunks.append(cur); cur = line + "\n"
+        if len(cur) + len(line) > 8000:
+            chunks.append(cur); cur = line + "\n"
         else: cur += line + "\n"
     if cur: chunks.append(cur)
+    log(f"Chunks: {len(chunks)}")
     all_items = []
-    for ch in chunks:
+    for i, ch in enumerate(chunks):
         prompt = f"""انت خبير أدوية السودان. المورد: {supplier}
-استخرج كل دواء سطر واحد فقط:
+استخرج كل دواء، بما فيهو الأدوية العربية، سطر واحد فقط:
 الاسم التجاري | الاسم العلمي | العبوة | السعر | الشركة | تاريخ الانتهاء
-السعر رقم فقط.
+قواعد مهمة:
+- السعر رقم فقط بدون فاصلة وبدون .00 - مثال: 1300 مش 130000، و 29500 مش 2950000
+- لو الاسم عربي، اكتبو عربي زي ما هو، مثلا: رباط ضاغط بني | | Dozen | 38088 | | 2028/11/30
+- لا تنسى أي صنف، اقرأ كل السطور
+- لا تكرر الصنف
 النص:
 {ch}
 """
         try:
             t = call_openrouter_free(prompt)
-            log(f"OpenRouter Free OK: {t[:200]}")
+            log(f"Chunk {i+1} OK: {t[:200]}")
             if t: all_items.extend(parse_ai_text(t, supplier))
-        except Exception as e: log(f"OpenRouter Free error: {e}")
+        except Exception as e: log(f"Chunk {i+1} error: {e}")
     return all_items
 
 def delete_old(supplier):
@@ -141,7 +157,7 @@ def delete_old(supplier):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_admin(update.effective_user.id):
-        await update.message.reply_text(f"أهلاً يا أدمن 👑\n\nبوت جديد نضيف ⚡\nOXR للـ PDF + OpenRouter Free + Vision للصور\nبدون Groq وبدون Gemini وبدون Claude\n\nارسل أي PDF - نص أو صور - وحأقراهو.")
+        await update.message.reply_text(f"أهلاً يا أدمن 👑\n\nبوت جديد نضيف ⚡\nOXR للـ PDF + OpenRouter Free + Vision للصور\nبيقرا عربي وانجليزي، وكل الصفحات\nبدون Groq وبدون Gemini وبدون Claude\n\nارسل أي PDF - نص أو صور - وحأقراهو.")
     else:
         await update.message.reply_text("أهلاً بيك 💊\nاكتب اسم الدواء.\nمثال: بنادول")
 
@@ -188,13 +204,11 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"وصلني {supplier}، بقرا فيهو بـ OXR + Vision... ⚡")
     try:
         f = await doc.get_file(); buf = io.BytesIO(); await f.download_to_memory(buf); pdf_bytes = buf.getvalue()
-        # 1 - جرب OXR أول - بيقرا نص وصور
         all_text = ""
         try:
             all_text = call_oxr(pdf_bytes)
             log(f"OXR text len: {len(all_text)}")
         except Exception as e: log(f"OXR error: {e}")
-        # 2 - لو OXR ما قرا، جرب pdfplumber العادي
         if len(all_text.strip()) < 200:
             log("OXR ضعيف، نجرب pdfplumber")
             with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
@@ -205,19 +219,18 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
             log("Mode: TEXT via OXR")
             items = clean_with_ai(all_text, supplier)
         else:
-            # 3 - الملف صور بالكامل - حوله لصور واقراه بـ Vision
             log("Mode: IMAGE - Vision")
             await update.message.reply_text("الملف صور، حأحولو لصور وأقراهو بـ Vision 👀...")
             doc_pdf = fitz.open(stream=pdf_bytes, filetype="pdf")
             for page_num, page in enumerate(doc_pdf):
-                if page_num >= 20: break
                 pix = page.get_pixmap(dpi=250)
                 enhanced = enhance_image(pix.tobytes("png"))
                 b64 = base64.b64encode(enhanced).decode()
                 prompt = f"""انت خبير أدوية السودان. المورد: {supplier}
-هذه صورة قائمة أسعار، اقرأ كل دواء سطر واحد فقط:
+هذه صورة قائمة أسعار، اقرأ كل دواء بما فيهو العربي، سطر واحد فقط:
 الاسم التجاري | الاسم العلمي | العبوة | السعر | الشركة | تاريخ الانتهاء
-السعر رقم فقط.
+السعر رقم فقط بدون فاصلة وبدون .00 - مثال: 1300 مش 130000
+لو الاسم عربي اكتبو عربي زي ما هو.
 """
                 try:
                     t = call_openrouter_free(prompt, img_b64=b64)
@@ -225,11 +238,14 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     items.extend(parse_ai_text(t, supplier))
                 except Exception as e: log(f"Vision error page {page_num+1}: {e}")
         if not items:
-            await update.message.reply_text("ما قدرت أقرا الملف 😔\nصور لي Logs - سطر OXR error أو Vision error")
+            await update.message.reply_text("ما قدرت أقرا الملف 😔\nصور لي Logs")
             return
         pending_data[update.effective_user.id] = {"items": items, "supplier": supplier}
-        preview = "\n".join([f"💊 {t} | 💰 {pr}" for t,s,p,pr,c,_,_ in items[:15]])
-        await update.message.reply_text(f"قرا {len(items)} صنف من {supplier}.\n\nأول 15:\n{preview}\n\nلو كويسة اكتب `نعم` عشان أرفع.\nلو ما كويسة اكتب `لا`.")
+        # Preview: عربي + انجليزي عشان نتأكد قبل الرفع
+        arabic_items = [x for x in items if is_arabic(x[0])]
+        preview_ar = "\n".join([f"💊 {t} | 💰 {pr}" for t,s,p,pr,c,_,_ in arabic_items[:10]])
+        preview_en = "\n".join([f"💊 {t} | 💰 {pr}" for t,s,p,pr,c,_,_ in items[:10]])
+        await update.message.reply_text(f"قرا {len(items)} صنف من {supplier}.\n\nعربي ({len(arabic_items)}):\n{preview_ar if preview_ar else 'ما لقى عربي'}\n\nانجليزي أول 10:\n{preview_en}\n\nلو كويسة اكتب `نعم` عشان أرفع.\nلو ما كويسة اكتب `لا`.")
     except Exception as e: await update.message.reply_text(f"خطأ: {e}")
 
 if __name__ == "__main__":
