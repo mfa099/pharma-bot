@@ -31,8 +31,6 @@ def parse_price(s):
     return int(nums[0]) if nums else 999999999
 
 def fix_price(raw):
-    # "1,300.00" -> "1300" مش "130000"
-    # "29,500.00" -> "29500" مش "2950000"
     s = str(raw).replace(",", "").strip()
     if "." in s:
         s = s.split(".")[0]
@@ -43,7 +41,7 @@ def fix_price(raw):
 def is_arabic(text):
     return any('\u0600' <= c <= '\u06FF' for c in text)
 
-# ===== 1 - OXR : بيقرا PDF نص وصور - مجاني بدون مفتاح =====
+# ===== OXR : للملفات الصور فقط =====
 def call_oxr(pdf_bytes):
     boundary = "----OXRBoundary123"
     body = b""
@@ -71,7 +69,6 @@ def call_oxr(pdf_bytes):
         log(f"OXR len: {len(txt)}")
         return txt
 
-# ===== 2 - تحسين الصورة =====
 def enhance_image(img_bytes):
     img = Image.open(io.BytesIO(img_bytes)).convert("L")
     img = img.resize((img.width*2, img.height*2))
@@ -80,7 +77,6 @@ def enhance_image(img_bytes):
     buf = io.BytesIO(); img.save(buf, format="PNG")
     return buf.getvalue()
 
-# ===== 3 - OpenRouter Free Router + Nemotron Vision =====
 def call_openrouter_free(prompt, img_b64=None):
     url = "https://openrouter.ai/api/v1/chat/completions"
     if img_b64:
@@ -116,7 +112,6 @@ def parse_ai_text(text, supplier):
     return items
 
 def clean_with_ai(all_text, supplier):
-    # قسم النص - 8000 حرف عشان يقرا كل الصفحات
     chunks = []; cur = ""
     for line in all_text.split("\n"):
         if len(cur) + len(line) > 8000:
@@ -157,7 +152,7 @@ def delete_old(supplier):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_admin(update.effective_user.id):
-        await update.message.reply_text(f"أهلاً يا أدمن 👑\n\nبوت جديد نضيف ⚡\nOXR للـ PDF + OpenRouter Free + Vision للصور\nبيقرا عربي وانجليزي، وكل الصفحات\nبدون Groq وبدون Gemini وبدون Claude\n\nارسل أي PDF - نص أو صور - وحأقراهو.")
+        await update.message.reply_text(f"أهلاً يا أدمن 👑\n\nبوت جديد نضيف ⚡\npdfplumber أول + OXR للصور + OpenRouter Free + Vision\nبيقرا عربي وانجليزي، وكل الصفحات\n\nارسل أي PDF - نص أو صور - وحأقراهو.")
     else:
         await update.message.reply_text("أهلاً بيك 💊\nاكتب اسم الدواء.\nمثال: بنادول")
 
@@ -201,22 +196,26 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not doc or not doc.file_name.lower().endswith('.pdf'): await update.message.reply_text("ارسل PDF بس 🙏"); return
     supplier = doc.file_name.replace('.pdf','').replace('.PDF','').strip()
     supplier = re.sub(r'^\(\d+\)\s*\d+_', '', supplier).strip()
-    await update.message.reply_text(f"وصلني {supplier}، بقرا فيهو بـ OXR + Vision... ⚡")
+    await update.message.reply_text(f"وصلني {supplier}، بقرا فيهو... ⚡")
     try:
         f = await doc.get_file(); buf = io.BytesIO(); await f.download_to_memory(buf); pdf_bytes = buf.getvalue()
         all_text = ""
+        # 1 - جرب pdfplumber أول - شغال 100% للملفات الفيها نص زي الوالي
         try:
-            all_text = call_oxr(pdf_bytes)
-            log(f"OXR text len: {len(all_text)}")
-        except Exception as e: log(f"OXR error: {e}")
-        if len(all_text.strip()) < 200:
-            log("OXR ضعيف، نجرب pdfplumber")
             with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
                 for page in pdf.pages: all_text += (page.extract_text() or "") + "\n"
             log(f"pdfplumber len: {len(all_text)}")
+        except Exception as e: log(f"pdfplumber error: {e}")
+        # 2 - لو pdfplumber ما قرا - يعني الملف صور - جرب OXR
+        if len(all_text.strip()) < 200:
+            log("pdfplumber ضعيف، نجرب OXR")
+            try:
+                all_text = call_oxr(pdf_bytes)
+                log(f"OXR text len: {len(all_text)}")
+            except Exception as e: log(f"OXR error: {e}")
         items = []
         if len(all_text.strip()) > 500:
-            log("Mode: TEXT via OXR")
+            log("Mode: TEXT")
             items = clean_with_ai(all_text, supplier)
         else:
             log("Mode: IMAGE - Vision")
@@ -241,7 +240,6 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("ما قدرت أقرا الملف 😔\nصور لي Logs")
             return
         pending_data[update.effective_user.id] = {"items": items, "supplier": supplier}
-        # Preview: عربي + انجليزي عشان نتأكد قبل الرفع
         arabic_items = [x for x in items if is_arabic(x[0])]
         preview_ar = "\n".join([f"💊 {t} | 💰 {pr}" for t,s,p,pr,c,_,_ in arabic_items[:10]])
         preview_en = "\n".join([f"💊 {t} | 💰 {pr}" for t,s,p,pr,c,_,_ in items[:10]])
