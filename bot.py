@@ -49,7 +49,6 @@ def parse_pdf_generic(text_all):
             if re.match(r'^\d+\s*/\s*\d+$', line): continue
             if "page" in line.lower() and len(line) < 20: continue
             if line.lower().startswith("total"): continue
-            # شركة في النص
             if not any(ch.isdigit() for ch in line) and 2 < len(line) < 40 and len(line.split()) <= 3:
                 if not re.match(r'^([A-Z]\s+)+[A-Z]$', line):
                     current_company = fix_arabic(line)
@@ -89,11 +88,27 @@ def parse_pdf_generic(text_all):
             results.append([fix_arabic(trade), fix_arabic(scientific), fix_arabic(pack), price, current_company, "", expiry])
     return results
 
+def delete_old_supplier(supplier):
+    try:
+        rows = sheet.get_all_values()
+        to_delete = []
+        for idx, r in enumerate(rows, start=1):
+            if idx == 1: continue
+            if len(r) > 5 and r[5].strip() == supplier.strip():
+                to_delete.append(idx)
+        for idx in reversed(to_delete):
+            sheet.delete_rows(idx)
+        return len(to_delete)
+    except Exception as e:
+        print(f"delete error: {e}")
+        return 0
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("أهلاً بيك في بوت مقارنة أسعار الأدوية 💊\n\nاكتب اسم الدواء (تجاري أو علمي، عربي أو إنجليزي)، وحأجيب ليك كل الأسعار مرتبة من الأرخص للأغلى.\n\nمثال: بنادول أو Paracetamol\n\nعشان ترفع برايس جديد: ارسل ملف PDF هنا.")
+    await update.message.reply_text("أهلاً بيك في بوت مقارنة أسعار الأدوية 💊\n\nاكتب اسم الدواء (تجاري أو علمي، عربي أو إنجليزي).\n\nمثال: بنادول\nمثال لمورد واحد: بنادول @ الوالي\n\nعشان ترفع برايس جديد: ارسل ملف PDF هنا.")
 
 async def search(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.message.text.strip().lower()
+    query_raw = update.message.text.strip()
+    query = query_raw.lower()
     if query.startswith("/"):
         return
     if query in ["نعم", "yes", "ايوا", "ايوه", "نعم ارفع"]:
@@ -102,7 +117,9 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("ما في ملف معلق، ارسل PDF أول.")
             return
         items = data["items"]; supplier = data["supplier"]
-        await update.message.reply_text(f"تمام، حأرفع {len(items)} صنف من {supplier}...")
+        await update.message.reply_text(f"تمام، حأمسح القديم حق {supplier} وأرفع الجديد...")
+        deleted = delete_old_supplier(supplier)
+        await update.message.reply_text(f"مسحت {deleted} صنف قديم من {supplier}، وحأرفع {len(items)} صنف جديد...")
         try:
             rows_to_add = []
             for trade, sci, pack, price, company, _, expiry in items:
@@ -111,7 +128,7 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 rows_to_add.append([trade, sci, pack, price, company, supplier, expiry])
             for k in range(0, len(rows_to_add), 100):
                 sheet.append_rows(rows_to_add[k:k+100])
-            await update.message.reply_text(f"تم ✅ رفعت {len(rows_to_add)} صنف من {supplier} في الشيت.")
+            await update.message.reply_text(f"تم ✅ رفعت {len(rows_to_add)} صنف من {supplier} في الشيت.\nالقديم اتمسح والجديد اترفع.")
         except Exception as e:
             await update.message.reply_text(f"ما قدرت أرفع: {e}")
         pending_data.pop(update.effective_user.id, None)
@@ -120,14 +137,36 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE):
         pending_data.pop(update.effective_user.id, None)
         await update.message.reply_text("تمام، لغيت الرفع.")
         return
+    # تفتيش: اسم دواء @ مورد
+    drug_query = query
+    supplier_filter = ""
+    if "@" in query:
+        parts = query.split("@", 1)
+        drug_query = parts[0].strip()
+        supplier_filter = parts[1].strip()
+    elif " من " in query:
+        parts = query.split(" من ", 1)
+        drug_query = parts[0].strip()
+        supplier_filter = parts[1].strip()
     try:
         rows = sheet.get_all_values()[1:]
-        found = [r for r in rows if r and (query in r[0].lower() or (len(r)>1 and query in r[1].lower()))]
+        found = []
+        for r in rows:
+            if not r: continue
+            match_drug = drug_query in r[0].lower() or (len(r)>1 and drug_query in r[1].lower())
+            match_sup = True
+            if supplier_filter:
+                match_sup = len(r)>5 and supplier_filter in r[5].lower()
+            if match_drug and match_sup:
+                found.append(r)
         if not found:
-            await update.message.reply_text(f"ما لقيت '{query}' 😔\nجرب الاسم التجاري أو العلمي.")
+            await update.message.reply_text(f"ما لقيت '{query_raw}' 😔\nجرب الاسم التجاري أو العلمي.")
             return
         found.sort(key=lambda r: parse_price(r[3] if len(r) > 3 else ""))
-        msg = f"نتائج '{query}' - من الأرخص للأغلى 👇\n\n"
+        if supplier_filter:
+            msg = f"نتائج '{drug_query}' من {supplier_filter} 👇\n\n"
+        else:
+            msg = f"نتائج '{drug_query}' - من الأرخص للأغلى 👇\n\n"
         for r in found[:20]:
             trade = r[0] if len(r)>0 else ""
             sci = r[1] if len(r)>1 else ""
@@ -149,7 +188,6 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("ارسل ملف PDF بس 🙏")
         return
     supplier = fix_arabic(doc.file_name.replace('.pdf','').replace('.PDF','').strip())
-    # نضف اسم المورد من أرقام زي (1) 041029_
     supplier = re.sub(r'^\(\d+\)\s*\d+_', '', supplier).strip()
     await update.message.reply_text(f"وصلني ملف {supplier}، بقرا فيهو... ⏳")
     try:
@@ -165,7 +203,7 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         pending_data[update.effective_user.id] = {"items": items, "supplier": supplier}
         preview = "\n".join([f"{t} | {s} | {p} | {pr} | {c}" for t,s,p,pr,c,_,_ in items[:10]])
-        await update.message.reply_text(f"لقيت {len(items)} صنف من {supplier}.\n\nأول 10:\n{preview}\n\nلو صح اكتب `نعم` عشان أرفع.")
+        await update.message.reply_text(f"لقيت {len(items)} صنف من {supplier}.\n\nأول 10:\n{preview}\n\nلو رفعتو، حأمسح القديم حق {supplier} وأرفع الجديد.\nلو صح اكتب `نعم` عشان أرفع.")
     except Exception as e:
         await update.message.reply_text(f"ما قدرت أقرا الملف: {e}")
 
