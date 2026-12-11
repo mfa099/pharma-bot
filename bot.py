@@ -20,59 +20,25 @@ def parse_price(s):
     nums = re.findall(r'\d+', str(s).replace(',', ''))
     return int(nums[0]) if nums else 999999999
 
-def clean_price(text):
-    # يطلع السعر من أي نص: 56,896.00 -> 56896
-    m = re.findall(r'\d[\d,]*\.?\d*', text)
-    if not m:
-        return ""
-    # ناخد أكبر رقم في السطر، ده غالبا السعر
-    best = max(m, key=lambda x: len(x.replace(',', '').replace('.', '')))
-    return best.replace(',', '').split('.')[0]
-
-def is_company_line(line):
-    # الشركة: سطر قصير، ما فيهو أرقام، ما فيهو mg / ml / Tabs / box
-    if any(ch.isdigit() for ch in line):
-        return False
-    low = line.lower()
-    if any(w in low for w in ["mg", "ml", "tabs", "tab", "box", "bottle", "inj", "syr", "caps", "cream", "susp", "drops", "amp", "vial"]):
-        return False
-    if len(line) < 30 and len(line.split()) <= 3:
-        return True
-    return False
-
 def parse_pdf_generic(text_all):
-    # يرجع list من [اسم, سعر, شركة, مورد, صلاحية]
     lines = [l.strip() for l in text_all.split("\n") if l.strip()]
     results = []
     current_company = ""
-    # مورد من اسم الملف حنضيفو بعدين
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        # شركة؟
-        if is_company_line(line):
+    for line in lines:
+        if not any(ch.isdigit() for ch in line) and len(line) < 30:
             current_company = line
-            i += 1
             continue
-        # تاريخ صلاحية؟
-        date_match = re.search(r'\d{4}/\d{2}/\d{2}|\d{2}/\d{2}/\d{4}|\d{2}-\d{2}-\d{4}', line)
-        # لو السطر فيهو سعر
-        if any(ch.isdigit() for ch in line):
-            price = clean_price(line)
-            # اسم الدواء = السطر من غير السعر والتاريخ
-            name = re.sub(r'\d[\d,]*\.?\d*', '', line)
-            name = re.sub(r'\d{4}/\d{2}/\d{2}|\d{2}/\d{2}/\d{4}', '', name).strip(" -:;|")
-            expiry = date_match.group(0) if date_match else ""
-            # لو الاسم قصير شديد، ممكن يكون الاسم في السطر القبلي
-            if len(name) < 3 and i > 0:
-                name = lines[i-1]
-            # لو السطر الجاي هو تاريخ بس، شيلو
-            if i+1 < len(lines) and re.search(r'\d{4}/\d{2}/\d{2}', lines[i+1]):
-                expiry = re.search(r'\d{4}/\d{2}/\d{2}', lines[i+1]).group(0)
-                i += 1
-            if name and price and int(price) > 0:
-                results.append([name, price, current_company, "", expiry])
-        i += 1
+        date_m = re.search(r'(\d{4}/\d{2}/\d{2})', line)
+        expiry = date_m.group(1) if date_m else ""
+        line_no_date = re.sub(r'\d{4}/\d{2}/\d{2}', '', line).strip()
+        price_m = re.findall(r'\d[\d,]*\.\d{2}|\d[\d,]+', line_no_date)
+        if not price_m:
+            continue
+        price = price_m[-1].replace(',', '').split('.')[0]
+        name = re.sub(r'^\d+\s*', '', line_no_date)
+        name = name.replace(price_m[-1], '').strip()
+        if len(name) > 3 and price.isdigit() and int(price) > 0:
+            results.append([name, price, current_company, "", expiry])
     return results
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -94,7 +60,6 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE):
             rows_to_add = []
             for name, price, company, _, expiry in items:
                 rows_to_add.append([name, price, company, supplier, expiry])
-            # نرفع على دفعات 100 صنف
             for k in range(0, len(rows_to_add), 100):
                 sheet.append_rows(rows_to_add[k:k+100])
             await update.message.reply_text(f"تم ✅ رفعت {len(rows_to_add)} صنف من {supplier} في الشيت.\nجرب افتش باسم دواء هسي.")
@@ -133,7 +98,6 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not doc or not doc.file_name.lower().endswith('.pdf'):
         await update.message.reply_text("ارسل ملف PDF بس 🙏")
         return
-    # اسم المورد = اسم الملف من غير .pdf
     supplier = doc.file_name.replace('.pdf', '').replace('.PDF', '').strip()
     await update.message.reply_text(f"وصلني ملف {supplier}، بقرا فيهو... ⏳")
     try:
@@ -146,15 +110,15 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for page in pdf.pages:
                 all_text += (page.extract_text() or "") + "\n"
         if not all_text.strip():
-            await update.message.reply_text("ما قدرت أقرا نص من الـ PDF ده 😔\nممكن يكون صور، حنجرب قراءة الصور بعدين.")
+            await update.message.reply_text("ما قدرت أقرا نص من الـ PDF ده 😔\nممكن يكون صور.")
             return
         items = parse_pdf_generic(all_text)
         if not items:
-            await update.message.reply_text("قرايت الملف لكن ما لقيت أسعار واضحة 😔\nجرب ملف تاني.")
+            await update.message.reply_text("قرايت الملف لكن ما لقيت أسعار واضحة 😔")
             return
         pending_data[update.effective_user.id] = {"items": items, "supplier": supplier}
-        preview = "\n".join([f"{n} - {p} - {c}" for n, p, c, _, _ in items[:15]])
-        await update.message.reply_text(f"لقيت {len(items)} صنف من {supplier}.\n\nأول 15 صنف:\n\n{preview}\n\nلو صح، اكتب `نعم` عشان أرفعهم كلهم في الشيت.")
+        preview = "\n".join([f"{n} - {p}" for n, p, c, _, _ in items[:15]])
+        await update.message.reply_text(f"لقيت {len(items)} صنف من {supplier}.\n\nأول 15 صنف:\n\n{preview}\n\nلو صح، اكتب `نعم` عشان أرفعهم كلهم.")
     except Exception as e:
         await update.message.reply_text(f"ما قدرت أقرا الملف: {e}")
 
