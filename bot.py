@@ -12,6 +12,7 @@ GOOGLE_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 GROQ_KEY = os.getenv("GROQ_API_KEY", "")
 GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
+OPENROUTER_KEY = os.getenv("OPENROUTER_KEY", "")
 
 creds = Credentials.from_service_account_info(json.loads(GOOGLE_JSON), scopes=["https://www.googleapis.com/auth/spreadsheets"])
 client = gspread.authorize(creds)
@@ -24,10 +25,24 @@ def parse_price(s):
     nums = re.findall(r'\d+', str(s).replace(',', ''))
     return int(nums[0]) if nums else 999999999
 
+# ===== العقول الثلاثة =====
+def call_openrouter(prompt):
+    url = "https://openrouter.ai/api/v1/chat/completions"
+    payload = json.dumps({
+        "model": "deepseek/deepseek-chat-v3-0324:free",
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.1,
+        "max_tokens": 6000
+    }).encode()
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json", "Authorization": f"Bearer {OPENROUTER_KEY}", "HTTP-Referer": "https://render.com", "X-Title": "Pharma Bot"})
+    with urllib.request.urlopen(req, timeout=90) as resp:
+        res = json.loads(resp.read().decode())
+        return res["choices"][0]["message"]["content"]
+
 def call_groq(prompt):
     url = "https://api.groq.com/openai/v1/chat/completions"
     payload = json.dumps({
-        "model": "openai/gpt-oss-120b",
+        "model": "llama-3.3-70b-versatile",
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.1,
         "max_tokens": 6000
@@ -44,6 +59,33 @@ def call_gemini(prompt):
     with urllib.request.urlopen(req, timeout=90) as resp:
         res = json.loads(resp.read().decode())
         return res["candidates"][0]["content"]["parts"][0]["text"]
+
+def call_ai(prompt):
+    # 1 - OpenRouter الأول - الأقوى
+    if OPENROUTER_KEY:
+        try:
+            t = call_openrouter(prompt)
+            print(f"OpenRouter OK: {t[:200]}")
+            if t and "|" in t: return t
+        except Exception as e:
+            print(f"OpenRouter error: {e}")
+    # 2 - Groq الكبير 70b
+    if GROQ_KEY:
+        try:
+            t = call_groq(prompt)
+            print(f"Groq OK: {t[:200]}")
+            if t and "|" in t: return t
+        except Exception as e:
+            print(f"Groq error: {e}")
+    # 3 - Gemini احتياطي
+    if GEMINI_KEY:
+        try:
+            t = call_gemini(prompt)
+            print(f"Gemini OK: {t[:200]}")
+            return t
+        except Exception as e:
+            print(f"Gemini error: {e}")
+    return None
 
 def parse_ai_text(text, supplier):
     items = []
@@ -82,21 +124,7 @@ def clean_with_ai(all_text, supplier):
 {ch}
 """
         print(f"AI chunk {i+1}/{len(chunks)}")
-        text = None
-        # جرب Groq أول
-        if GROQ_KEY:
-            try:
-                text = call_groq(prompt)
-                print(f"Groq raw: {text[:300]}")
-            except Exception as e:
-                print(f"Groq error: {e}")
-        # لو Groq فشل، جرب Gemini
-        if not text and GEMINI_KEY:
-            try:
-                text = call_gemini(prompt)
-                print(f"Gemini raw: {text[:300]}")
-            except Exception as e:
-                print(f"Gemini error: {e}")
+        text = call_ai(prompt)
         if text:
             items = parse_ai_text(text, supplier)
             print(f"Chunk items: {len(items)}")
@@ -120,7 +148,7 @@ def delete_old_supplier(supplier):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_admin(update.effective_user.id):
-        await update.message.reply_text(f"أهلاً يا أدمن 👑\nID بتاعك: {update.effective_user.id}\n\nالبوت مربوط بذكاء اصطناعي ⚡\nGroq + Gemini احتياطي\n\nارسل PDF وحأقراهو وأنظمو ليك، وانت توافق قبل الرفع.")
+        await update.message.reply_text(f"أهلاً يا أدمن 👑\nID بتاعك: {update.effective_user.id}\n\nالبوت مربوط بـ 3 عقول ⚡\nOpenRouter + Groq 70b + Gemini\n\nارسل PDF وحأقراهو وأنظمو ليك، وانت توافق قبل الرفع.")
     else:
         await update.message.reply_text("أهلاً بيك في بوت مقارنة أسعار الأدوية 💊\n\nاكتب اسم الدواء (تجاري أو علمي).\n\nمثال: بنادول")
 
@@ -192,7 +220,7 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     supplier = doc.file_name.replace('.pdf','').replace('.PDF','').strip()
     supplier = re.sub(r'^\(\d+\)\s*\d+_', '', supplier).strip()
-    await update.message.reply_text(f"وصلني ملف {supplier}، بقرا فيهو بالذكاء الاصطناعي... ⚡\nالملفات الكبيرة ممكن تاخد دقيقة.")
+    await update.message.reply_text(f"وصلني ملف {supplier}، بقرا فيهو بـ 3 عقول... ⚡\nالملفات الكبيرة ممكن تاخد دقيقة.")
     try:
         f = await doc.get_file(); buf = io.BytesIO(); await f.download_to_memory(buf); buf.seek(0)
         all_text = ""
@@ -206,11 +234,11 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         items = clean_with_ai(all_text, supplier)
         if not items:
-            await update.message.reply_text("الذكاء الاصطناعي ما قدر يقرا الملف 😔\nافتح Render -> Logs وصور لي سطر `Groq error` أو `Gemini error`.")
+            await update.message.reply_text("الـ 3 عقول ما قدرو يقرا الملف 😔\nافتح Render -> Logs وصور لي سطر `OpenRouter error`")
             return
         pending_data[update.effective_user.id] = {"items": items, "supplier": supplier}
         preview = "\n".join([f"💊 {t} | 🧪 {s} | 📦 {p} | 💰 {pr} | 🏭 {c}" for t,s,p,pr,c,_,_ in items[:15]])
-        await update.message.reply_text(f"الذكاء الاصطناعي قرا {len(items)} صنف من {supplier}.\n\nأول 15 بعد التنظيف:\n{preview}\n\nدي الرسالة الجاتني، هل هي كويسة؟\nلو كويسة اكتب `نعم` عشان أرفع.\nلو ما كويسة اكتب `لا`.")
+        await update.message.reply_text(f"قرا {len(items)} صنف من {supplier}.\n\nأول 15 بعد التنظيف:\n{preview}\n\nلو كويسة اكتب `نعم` عشان أرفع.\nلو ما كويسة اكتب `لا`.")
     except Exception as e:
         await update.message.reply_text(f"ما قدرت أقرا الملف: {e}")
 
