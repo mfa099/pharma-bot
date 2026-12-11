@@ -24,71 +24,83 @@ def parse_price(s):
     nums = re.findall(r'\d+', str(s).replace(',', ''))
     return int(nums[0]) if nums else 999999999
 
-# ===== Groq - الموديل الأثبت =====
-def groq_clean_chunk(chunk, supplier):
-    if not GROQ_KEY:
-        print("GROQ_KEY missing")
-        return None
-    prompt = f"""انت خبير قراءة قوائم أسعار أدوية في السودان.
-المورد: {supplier}
-النص التالي من PDF وقد يكون ملخبط في العربي أو مقلوب.
-استخرج كل دواء في سطر واحد فقط بهذا الشكل، بدون أي شرح:
-الاسم التجاري | الاسم العلمي | العبوة | السعر | الشركة | تاريخ الانتهاء
-قواعد: أصلح العربي واكتبه مقروء، السعر رقم فقط، لو ما في تاريخ اكتب فارغ، تجاهل أي سطر ما دواء.
+def call_groq(prompt):
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    payload = json.dumps({
+        "model": "openai/gpt-oss-120b",
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.1,
+        "max_tokens": 6000
+    }).encode()
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json", "Authorization": f"Bearer {GROQ_KEY}"})
+    with urllib.request.urlopen(req, timeout=90) as resp:
+        res = json.loads(resp.read().decode())
+        return res["choices"][0]["message"]["content"]
 
-النص:
-{chunk}
-"""
-    try:
-        url = "https://api.groq.com/openai/v1/chat/completions"
-        payload = json.dumps({
-            "model": "llama-3.1-8b-instant",
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.1,
-            "max_tokens": 4000
-        }).encode()
-        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json", "Authorization": f"Bearer {GROQ_KEY}"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            res = json.loads(resp.read().decode())
-            text = res["choices"][0]["message"]["content"]
-            print(f"Groq raw: {text[:500]}")
-            items = []
-            for line in text.split("\n"):
-                line = line.strip().replace("*","").replace("**","")
-                if "|" not in line: continue
-                parts = [p.strip() for p in line.split("|")]
-                if len(parts) < 4: continue
-                while len(parts) < 6: parts.append("")
-                trade, sci, pack, price, company, expiry = parts[:6]
-                price = re.sub(r'[^0-9]', '', price)
-                if not trade or not price or len(trade) < 2: continue
-                if "الاسم" in trade or "trade" in trade.lower(): continue
-                if "قائمة" in trade or "اسعار" in trade: continue
-                items.append([trade, sci, pack, price, company or supplier, supplier, expiry])
-            return items
-    except Exception as e:
-        print(f"Groq error: {e}")
-        try:
-            import urllib.error
-            if isinstance(e, urllib.error.HTTPError):
-                print(f"Groq body: {e.read().decode()}")
-        except: pass
-        return None
+def call_gemini(prompt):
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={GEMINI_KEY}"
+    data = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode()
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=90) as resp:
+        res = json.loads(resp.read().decode())
+        return res["candidates"][0]["content"]["parts"][0]["text"]
 
-def clean_with_groq(all_text, supplier):
+def parse_ai_text(text, supplier):
+    items = []
+    for line in text.split("\n"):
+        line = line.strip().replace("*","").replace("**","")
+        if "|" not in line: continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 4: continue
+        while len(parts) < 6: parts.append("")
+        trade, sci, pack, price, company, expiry = parts[:6]
+        price = re.sub(r'[^0-9]', '', price)
+        if not trade or not price or len(trade) < 2: continue
+        if "الاسم" in trade or "trade" in trade.lower(): continue
+        if "قائمة" in trade or "اسعار" in trade: continue
+        items.append([trade, sci, pack, price, company or supplier, supplier, expiry])
+    return items
+
+def clean_with_ai(all_text, supplier):
     chunks = []
     cur = ""
     for line in all_text.split("\n"):
-        if len(cur) + len(line) > 5000:
+        if len(cur) + len(line) > 4000:
             chunks.append(cur); cur = line + "\n"
         else:
             cur += line + "\n"
     if cur: chunks.append(cur)
     all_items = []
     for i, ch in enumerate(chunks):
-        print(f"Groq chunk {i+1}/{len(chunks)} len={len(ch)}")
-        items = groq_clean_chunk(ch, supplier)
-        if items: all_items.extend(items)
+        prompt = f"""انت خبير قراءة قوائم أسعار أدوية في السودان.
+المورد: {supplier}
+النص التالي من PDF وقد يكون ملخبط في العربي.
+استخرج كل دواء في سطر واحد فقط بهذا الشكل، بدون أي شرح أو مقدمة:
+الاسم التجاري | الاسم العلمي | العبوة | السعر | الشركة | تاريخ الانتهاء
+قواعد: أصلح العربي واكتبه مقروء، السعر رقم فقط، لو ما في تاريخ اكتب فارغ، تجاهل أي سطر ما دواء.
+النص:
+{ch}
+"""
+        print(f"AI chunk {i+1}/{len(chunks)}")
+        text = None
+        # جرب Groq أول
+        if GROQ_KEY:
+            try:
+                text = call_groq(prompt)
+                print(f"Groq raw: {text[:300]}")
+            except Exception as e:
+                print(f"Groq error: {e}")
+        # لو Groq فشل، جرب Gemini
+        if not text and GEMINI_KEY:
+            try:
+                text = call_gemini(prompt)
+                print(f"Gemini raw: {text[:300]}")
+            except Exception as e:
+                print(f"Gemini error: {e}")
+        if text:
+            items = parse_ai_text(text, supplier)
+            print(f"Chunk items: {len(items)}")
+            all_items.extend(items)
     return all_items
 
 def delete_old_supplier(supplier):
@@ -108,7 +120,7 @@ def delete_old_supplier(supplier):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_admin(update.effective_user.id):
-        await update.message.reply_text(f"أهلاً يا أدمن 👑\nID بتاعك: {update.effective_user.id}\n\nالبوت هسي مربوط بـ Groq - ذكاء اصطناعي سريع ⚡\nبيقرا الملفات الكبيرة.\n\nارسل PDF وحأقراهو وأنظمو ليك، وانت توافق قبل الرفع.")
+        await update.message.reply_text(f"أهلاً يا أدمن 👑\nID بتاعك: {update.effective_user.id}\n\nالبوت مربوط بذكاء اصطناعي ⚡\nGroq + Gemini احتياطي\n\nارسل PDF وحأقراهو وأنظمو ليك، وانت توافق قبل الرفع.")
     else:
         await update.message.reply_text("أهلاً بيك في بوت مقارنة أسعار الأدوية 💊\n\nاكتب اسم الدواء (تجاري أو علمي).\n\nمثال: بنادول")
 
@@ -180,7 +192,7 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     supplier = doc.file_name.replace('.pdf','').replace('.PDF','').strip()
     supplier = re.sub(r'^\(\d+\)\s*\d+_', '', supplier).strip()
-    await update.message.reply_text(f"وصلني ملف {supplier}، بقرا فيهو بـ Groq... ⚡\nالملفات الكبيرة ممكن تاخد دقيقة.")
+    await update.message.reply_text(f"وصلني ملف {supplier}، بقرا فيهو بالذكاء الاصطناعي... ⚡\nالملفات الكبيرة ممكن تاخد دقيقة.")
     try:
         f = await doc.get_file(); buf = io.BytesIO(); await f.download_to_memory(buf); buf.seek(0)
         all_text = ""
@@ -190,20 +202,20 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 all_text += t + "\n"
         print(f"PDF text len: {len(all_text)}")
         if not all_text.strip():
-            await update.message.reply_text("الملف ده كلو صور، ما فيهو نص 😔\nحنجرب طريقة الصور في الخطوة الجاية، هسي جرب ملف فيهو نص.")
+            await update.message.reply_text("الملف ده كلو صور، ما فيهو نص 😔\nجرب ملف فيهو نص.")
             return
-        items = clean_with_groq(all_text, supplier)
+        items = clean_with_ai(all_text, supplier)
         if not items:
-            await update.message.reply_text("Groq ما قدر يقرا الملف 😔\nافتح Render -> Logs وصور لي سطر `Groq error` عشان أشوف المشكلة.")
+            await update.message.reply_text("الذكاء الاصطناعي ما قدر يقرا الملف 😔\nافتح Render -> Logs وصور لي سطر `Groq error` أو `Gemini error`.")
             return
         pending_data[update.effective_user.id] = {"items": items, "supplier": supplier}
         preview = "\n".join([f"💊 {t} | 🧪 {s} | 📦 {p} | 💰 {pr} | 🏭 {c}" for t,s,p,pr,c,_,_ in items[:15]])
-        await update.message.reply_text(f"Groq قرا {len(items)} صنف من {supplier}.\n\nأول 15 بعد التنظيف:\n{preview}\n\nدي الرسالة الجاتني، هل هي كويسة؟\nلو كويسة اكتب `نعم` عشان أرفع.\nلو ما كويسة اكتب `لا`.")
+        await update.message.reply_text(f"الذكاء الاصطناعي قرا {len(items)} صنف من {supplier}.\n\nأول 15 بعد التنظيف:\n{preview}\n\nدي الرسالة الجاتني، هل هي كويسة؟\nلو كويسة اكتب `نعم` عشان أرفع.\nلو ما كويسة اكتب `لا`.")
     except Exception as e:
         await update.message.reply_text(f"ما قدرت أقرا الملف: {e}")
 
 async def photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("وصلتني الصورة ✅\nلسه بنطور قراءة الصور بـ Groq.")
+    await update.message.reply_text("وصلتني الصورة ✅")
 
 if __name__ == "__main__":
     app = ApplicationBuilder().token(TOKEN).build()
