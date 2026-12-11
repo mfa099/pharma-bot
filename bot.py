@@ -68,7 +68,8 @@ def call_vision(img_b64, supplier):
 
 def call_openrouter_text(prompt):
     url = "https://openrouter.ai/api/v1/chat/completions"
-    payload = json.dumps({"model": "meta-llama-3.3-70b-instruct:free", "messages": [{"role": "user", "content": prompt}], "temperature": 0.1, "max_tokens": 6000}).encode()
+    # ✅ مصلح - كان ناقص meta-llama/llama-
+    payload = json.dumps({"model": "meta-llama/llama-3.3-70b-instruct:free", "messages": [{"role": "user", "content": prompt}], "temperature": 0.1, "max_tokens": 6000}).encode()
     req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json", "Authorization": f"Bearer {OPENROUTER_KEY}"})
     with urllib.request.urlopen(req, timeout=90) as resp:
         res = json.loads(resp.read().decode())
@@ -83,7 +84,8 @@ def call_groq(prompt):
         return res["choices"][0]["message"]["content"]
 
 def call_gemini(prompt):
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={GEMINI_KEY}"
+    # ✅ مصلح - من 2.0 لـ 2.5
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_KEY}"
     data = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode()
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=90) as resp:
@@ -158,7 +160,7 @@ def delete_old_supplier(supplier):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_admin(update.effective_user.id):
-        await update.message.reply_text(f"أهلاً يا أدمن 👑\n\nالبوت بيقرا كل حاجة ⚡\nنص + تحسين صور + OCR + Vision\nOpenRouter + Groq 70b + Gemini 2.0\n\nارسل أي PDF - نص أو صور - وحأقراهو.")
+        await update.message.reply_text(f"أهلاً يا أدمن 👑\n\nالبوت بيقرا كل حاجة ⚡\nنص + تحسين صور + OCR + Vision\nOpenRouter + Groq 70b + Gemini 2.5\n\nارسل أي PDF - نص أو صور - وحأقراهو.")
     else:
         await update.message.reply_text("أهلاً بيك في بوت مقارنة أسعار الأدوية 💊\n\nاكتب اسم الدواء.\nمثال: بنادول")
 
