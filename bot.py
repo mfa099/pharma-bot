@@ -1,4 +1,4 @@
-import os, json, logging, re, io, urllib.request, time
+import os, json, logging, re, io, urllib.request, base64
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 from google.oauth2.service_account import Credentials
@@ -17,8 +17,7 @@ TOKEN = os.getenv("BOT_TOKEN")
 SHEET_ID = os.getenv("SHEET_ID")
 GOOGLE_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-LLAMA_KEY = os.getenv("LLAMA_CLOUD_API_KEY", "")
-HF_TOKEN = os.getenv("HF_TOKEN", "")
+OPENROUTER_KEY = os.getenv("OPENROUTER_KEY", "")
 
 creds = Credentials.from_service_account_info(json.loads(GOOGLE_JSON), scopes=["https://www.googleapis.com/auth/spreadsheets"])
 client = gspread.authorize(creds)
@@ -26,127 +25,32 @@ sheet = client.open_by_key(SHEET_ID).sheet1
 pending_data = {}
 
 def is_admin(uid): return uid == ADMIN_ID
-
 def parse_price(s):
     nums = re.findall(r'\d+', str(s).replace(',', ''))
     return int(nums[0]) if nums else 999999999
-
 def fix_price(raw):
     s = str(raw).replace(",", "").strip()
     if "." in s: s = s.split(".")[0]
     nums = re.findall(r'\d+', s)
-    if not nums: return ""
-    return nums[0]
+    return nums[0] if nums else ""
+def is_arabic(t): return any('\u0600' <= c <= '\u06FF' for c in t)
 
-def is_arabic(text):
-    return any('\u0600' <= c <= '\u06FF' for c in text)
+def enhance_image(b):
+    img = Image.open(io.BytesIO(b)).convert("L")
+    img = img.resize((img.width*2, img.height*2))
+    img = ImageEnhance.Contrast(img).enhance(1.8)
+    img = ImageEnhance.Sharpness(img).enhance(2.0)
+    buf = io.BytesIO(); img.save(buf, format="PNG"); return buf.getvalue()
 
-# ===== 1 - LlamaParse مجاني =====
-def call_llamaparse(pdf_bytes):
-    boundary = "----LlamaBoundary123"
-    body = b""
-    body += f"--{boundary}\r\n".encode()
-    body += b'Content-Disposition: form-data; name="file"; filename="doc.pdf"\r\nContent-Type: application/pdf\r\n\r\n'
-    body += pdf_bytes + b"\r\n"
-    body += f"--{boundary}--\r\n".encode()
-    req = urllib.request.Request(
-        "https://api.cloud.llamaindex.ai/api/parsing/upload",
-        data=body,
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}", "Authorization": f"Bearer {LLAMA_KEY}", "accept": "application/json"}
-    )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        res = json.loads(resp.read().decode())
-        job_id = res.get("id")
-    log(f"LlamaParse job: {job_id}")
-    for _ in range(30):
-        time.sleep(3)
-        req2 = urllib.request.Request(
-            f"https://api.cloud.llamaindex.ai/api/parsing/job/{job_id}/result/markdown",
-            headers={"Authorization": f"Bearer {LLAMA_KEY}"}
-        )
-        try:
-            with urllib.request.urlopen(req2, timeout=30) as resp2:
-                data = json.loads(resp2.read().decode())
-                md = data.get("markdown", "")
-                if md and len(md) > 200:
-                    log(f"LlamaParse len: {len(md)}")
-                    return md
-        except Exception as e:
-            log(f"LlamaParse wait: {e}")
-            continue
-    return ""
-
-# ===== 2 - Falcon-Arabic مجاني =====
-def call_falcon_arabic(text_chunk):
-    if not HF_TOKEN:
-        return text_chunk
-    try:
-        payload = json.dumps({
-            "inputs": f"صحح ترتيب الكلمات العربية في هذا النص، وحافظ على الأرقام والأسعار كما هي:\n{text_chunk[:3000]}",
-            "parameters": {"max_new_tokens": 2000, "temperature": 0.1}
-        }).encode()
-        req = urllib.request.Request(
-            "https://api-inference.huggingface.co/models/tiiuae/Falcon-Arabic-8B-Instruct",
-            data=payload,
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {HF_TOKEN}"}
-        )
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            res = json.loads(resp.read().decode())
-            if isinstance(res, list) and len(res) > 0:
-                out = res[0].get("generated_text", "")
-                if len(out) > 100:
-                    log("Falcon-Arabic fixed chunk")
-                    return out
-    except Exception as e:
-        log(f"Falcon-Arabic error: {e}")
-    return text_chunk
-
-def clean_with_free_ai(all_text, supplier):
-    chunks = []; cur = ""
-    for line in all_text.split("\n"):
-        if len(cur) + len(line) > 7000:
-            chunks.append(cur); cur = line + "\n"
-        else: cur += line + "\n"
-    if cur: chunks.append(cur)
-    log(f"Chunks: {len(chunks)}")
-    all_items = []
-    for i, ch in enumerate(chunks):
-        if is_arabic(ch):
-            log(f"Chunk {i+1} has Arabic, fixing with Falcon-Arabic...")
-            ch = call_falcon_arabic(ch)
-        items = parse_markdown_table(ch, supplier)
-        if items:
-            log(f"Chunk {i+1} markdown items: {len(items)}")
-            all_items.extend(items)
-        else:
-            items2 = parse_ai_text(ch, supplier)
-            log(f"Chunk {i+1} text items: {len(items2)}")
-            all_items.extend(items2)
-    return all_items
-
-def parse_markdown_table(text, supplier):
-    items = []
-    for line in text.split("\n"):
-        line = line.strip()
-        if "|" not in line: continue
-        if "---" in line: continue
-        parts = [p.strip() for p in line.split("|")]
-        parts = [p for p in parts if p != ""]
-        if len(parts) < 3: continue
-        if parts[0].isdigit():
-            parts = parts[1:]
-        if len(parts) < 4: continue
-        trade = parts[0]
-        sci = parts[1] if len(parts) > 1 else ""
-        pack = parts[2] if len(parts) > 2 else ""
-        price_raw = parts[3] if len(parts) > 3 else ""
-        expiry = parts[4] if len(parts) > 4 else ""
-        price = fix_price(price_raw)
-        if not trade or not price or len(trade) < 2: continue
-        if "الاسم" in trade or "اسم" in trade or "trade" in trade.lower() or "Item" in trade: continue
-        if "السعر" in trade or "Price" in trade: continue
-        items.append([trade, sci, pack, price, "", supplier, expiry])
-    return items
+def call_openrouter(prompt, img_b64=None):
+    url = "https://openrouter.ai/api/v1/chat/completions"
+    if img_b64:
+        payload = json.dumps({"model": "nvidia/nemotron-3.5-super-vl:free", "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}}]}], "temperature": 0.1, "max_tokens": 12000}).encode()
+    else:
+        payload = json.dumps({"model": "openrouter/free", "messages": [{"role": "user", "content": prompt}], "temperature": 0.1, "max_tokens": 12000}).encode()
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json", "Authorization": f"Bearer {OPENROUTER_KEY}"})
+    with urllib.request.urlopen(req, timeout=180) as r:
+        return json.loads(r.read().decode())["choices"][0]["message"]["content"]
 
 def parse_ai_text(text, supplier):
     items = []
@@ -163,28 +67,45 @@ def parse_ai_text(text, supplier):
         items.append([trade, sci, pack, price, company or supplier, supplier, expiry])
     return items
 
-def enhance_image(img_bytes):
-    img = Image.open(io.BytesIO(img_bytes)).convert("L")
-    img = img.resize((img.width*2, img.height*2))
-    img = ImageEnhance.Contrast(img).enhance(1.8)
-    img = ImageEnhance.Sharpness(img).enhance(2.0)
-    buf = io.BytesIO(); img.save(buf, format="PNG")
-    return buf.getvalue()
+def clean_with_ai(all_text, supplier):
+    chunks = []; cur = ""
+    for line in all_text.split("\n"):
+        if len(cur) + len(line) > 8000: chunks.append(cur); cur = line + "\n"
+        else: cur += line + "\n"
+    if cur: chunks.append(cur)
+    log(f"Chunks: {len(chunks)}")
+    all_items = []
+    for i, ch in enumerate(chunks):
+        prompt = f"""انت خبير أدوية السودان. المورد: {supplier}
+استخرج كل دواء، بما فيهو العربي، سطر واحد فقط:
+الاسم التجاري | الاسم العلمي | العبوة | السعر | الشركة | تاريخ الانتهاء
+- السعر رقم فقط بدون فاصلة وبدون .00 - مثال 1300 مش 130000
+- الاسم العلمي مهم جداً، لا تتركو فاضي، انقلو من عمود الاسم العلمي في الملف
+- لو الاسم عربي اكتبو عربي زي ما هو، ورتب الكلمات صح: مثال رباط ضاغط بني 12 قطعه مش 12 قطعه رباط
+- لا تنسى أي صنف
+النص:
+{ch}
+"""
+        try:
+            t = call_openrouter(prompt)
+            log(f"Chunk {i+1} OK: {t[:200]}")
+            if t: all_items.extend(parse_ai_text(t, supplier))
+        except Exception as e: log(f"Chunk {i+1} error: {e}")
+    return all_items
 
 def delete_old(supplier):
     try:
-        rows = sheet.get_all_values()
-        dels = []
+        rows = sheet.get_all_values(); dels = []
         for idx, r in enumerate(rows, start=1):
             if idx == 1: continue
             if len(r) > 5 and r[5].strip() == supplier.strip(): dels.append(idx)
         for idx in reversed(dels): sheet.delete_rows(idx)
         return len(dels)
-    except Exception as e: log(f"delete error: {e}"); return 0
+    except: return 0
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_admin(update.effective_user.id):
-        await update.message.reply_text(f"أهلاً يا أدمن 👑\n\nبوت نهائي مجاني ⚡\nLlamaParse للجداول + Falcon-Arabic للعربي\n\nارسل أي PDF وحأقراهو.")
+        await update.message.reply_text(f"أهلاً يا أدمن 👑\n\nبوت شغال ⚡\npdfplumber + OpenRouter Free\nبيقرا عربي وانجليزي وكل الصفحات\n\nارسل PDF وحأقراهو.")
     else:
         await update.message.reply_text("أهلاً بيك 💊\nاكتب اسم الدواء.\nمثال: بنادول")
 
@@ -228,37 +149,44 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not doc or not doc.file_name.lower().endswith('.pdf'): await update.message.reply_text("ارسل PDF بس 🙏"); return
     supplier = doc.file_name.replace('.pdf','').replace('.PDF','').strip()
     supplier = re.sub(r'^\(\d+\)\s*\d+_', '', supplier).strip()
-    await update.message.reply_text(f"وصلني {supplier}، بقرا فيهو بـ LlamaParse + Falcon-Arabic... ⚡")
+    await update.message.reply_text(f"وصلني {supplier}، بقرا فيهو... ⚡")
     try:
         f = await doc.get_file(); buf = io.BytesIO(); await f.download_to_memory(buf); pdf_bytes = buf.getvalue()
         all_text = ""
-        if LLAMA_KEY:
-            try:
-                all_text = call_llamaparse(pdf_bytes)
-                log(f"LlamaParse len: {len(all_text)}")
-            except Exception as e: log(f"LlamaParse error: {e}")
-        if len(all_text.strip()) < 200:
-            log("LlamaParse ضعيف، نجرب pdfplumber")
-            try:
-                with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-                    for page in pdf.pages: all_text += (page.extract_text() or "") + "\n"
-                log(f"pdfplumber len: {len(all_text)}")
-            except Exception as e: log(f"pdfplumber error: {e}")
+        try:
+            with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+                for page in pdf.pages: all_text += (page.extract_text() or "") + "\n"
+            log(f"pdfplumber len: {len(all_text)}")
+        except Exception as e: log(f"pdfplumber error: {e}")
         items = []
         if len(all_text.strip()) > 500:
-            log("Mode: TEXT via LlamaParse")
-            items = clean_with_free_ai(all_text, supplier)
+            items = clean_with_ai(all_text, supplier)
         else:
-            await update.message.reply_text("الملف صور، وما لقيت نص. جرب ملف نص أول.")
-            return
+            await update.message.reply_text("الملف صور، حأحولو لصور وأقراهو بـ Vision 👀...")
+            doc_pdf = fitz.open(stream=pdf_bytes, filetype="pdf")
+            for page_num, page in enumerate(doc_pdf):
+                pix = page.get_pixmap(dpi=250)
+                enhanced = enhance_image(pix.tobytes("png"))
+                b64 = base64.b64encode(enhanced).decode()
+                prompt = f"""انت خبير أدوية السودان. المورد: {supplier}
+هذه صورة قائمة أسعار، اقرأ كل دواء بما فيهو العربي، سطر واحد فقط:
+الاسم التجاري | الاسم العلمي | العبوة | السعر | الشركة | تاريخ الانتهاء
+السعر رقم فقط بدون فاصلة وبدون .00 - مثال 1300 مش 130000
+الاسم العلمي مهم، لا تتركو فاضي.
+لو الاسم عربي اكتبو عربي ورتبو صح.
+"""
+                try:
+                    t = call_openrouter(prompt, img_b64=b64)
+                    items.extend(parse_ai_text(t, supplier))
+                except Exception as e: log(f"Vision error: {e}")
         if not items:
             await update.message.reply_text("ما قدرت أقرا الملف 😔\nصور لي Logs")
             return
         pending_data[update.effective_user.id] = {"items": items, "supplier": supplier}
         arabic_items = [x for x in items if is_arabic(x[0])]
         preview_ar = "\n".join([f"💊 {t}\n🧪 {s if s else 'ما في علمي'}\n💰 {pr}" for t,s,p,pr,c,_,_ in arabic_items[:5]])
-        preview_en = "\n".join([f"💊 {t}\n🧪 {s if s else 'ما في علمي'}\n💰 {pr}" for t,s,p,pr,c,_,_ in items[:5]])
-        await update.message.reply_text(f"قرا {len(items)} صنف من {supplier}.\n\nعربي ({len(arabic_items)}):\n{preview_ar if preview_ar else 'ما لقى عربي'}\n\nانجليزي أول 5:\n{preview_en}\n\nلو كويسة اكتب `نعم` عشان أرفع.\nلو ما كويسة اكتب `لا`.")
+        preview_en = "\n".join([f"💊 {t}\n🧪 {s if s else 'ما في علمي'}\n💰 {pr}" for t,s,p,pr,c,_,_ in items[:10]])
+        await update.message.reply_text(f"قرا {len(items)} صنف من {supplier}.\n\nعربي ({len(arabic_items)}):\n{preview_ar if preview_ar else 'ما لقى عربي'}\n\nانجليزي أول 10:\n{preview_en}\n\nلو كويسة اكتب `نعم` عشان أرفع.\nلو ما كويسة اكتب `لا`.")
     except Exception as e: await update.message.reply_text(f"خطأ: {e}")
 
 if __name__ == "__main__":
