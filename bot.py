@@ -1,4 +1,4 @@
-import os, json, logging, re, io, urllib.request, base64, time
+import os, json, logging, re, io, urllib.request, time
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, ContextTypes, filters
 from google.oauth2.service_account import Credentials
@@ -17,8 +17,8 @@ TOKEN = os.getenv("BOT_TOKEN")
 SHEET_ID = os.getenv("SHEET_ID")
 GOOGLE_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-LLAMA_KEY = os.getenv("LLAMA_CLOUD_API_KEY", "")  # مجاني من cloud.llamaindex.ai
-HF_TOKEN = os.getenv("HF_TOKEN", "")  # مجاني من huggingface.co
+LLAMA_KEY = os.getenv("LLAMA_CLOUD_API_KEY", "")
+HF_TOKEN = os.getenv("HF_TOKEN", "")
 
 creds = Credentials.from_service_account_info(json.loads(GOOGLE_JSON), scopes=["https://www.googleapis.com/auth/spreadsheets"])
 client = gspread.authorize(creds)
@@ -41,9 +41,8 @@ def fix_price(raw):
 def is_arabic(text):
     return any('\u0600' <= c <= '\u06FF' for c in text)
 
-# ===== 1 - LlamaParse - مجاني - متخصص في جداول PDF =====
-def call_llamaparse(pdf_bytes, filename="doc.pdf"):
-    # 1 - ارفع الملف
+# ===== 1 - LlamaParse مجاني =====
+def call_llamaparse(pdf_bytes):
     boundary = "----LlamaBoundary123"
     body = b""
     body += f"--{boundary}\r\n".encode()
@@ -59,7 +58,6 @@ def call_llamaparse(pdf_bytes, filename="doc.pdf"):
         res = json.loads(resp.read().decode())
         job_id = res.get("id")
     log(f"LlamaParse job: {job_id}")
-    # 2 - استنى النتيجة
     for _ in range(30):
         time.sleep(3)
         req2 = urllib.request.Request(
@@ -78,15 +76,13 @@ def call_llamaparse(pdf_bytes, filename="doc.pdf"):
             continue
     return ""
 
-# ===== 2 - Falcon-Arabic - مجاني - يصلح العربي الملخبط =====
+# ===== 2 - Falcon-Arabic مجاني =====
 def call_falcon_arabic(text_chunk):
-    # Falcon-Arabic-8B - مجاني Open Weights - عن طريق Hugging Face
-    # لو ما اشتغل، بنرجع النص زي ما هو، وما بنقيف
     if not HF_TOKEN:
         return text_chunk
     try:
         payload = json.dumps({
-            "inputs": f"صحح ترتيب الكلمات العربية في هذا النص، وحافظ على الأرقام والأسعار كما هي، ولا تغير أي سعر:\n{text_chunk[:3000]}",
+            "inputs": f"صحح ترتيب الكلمات العربية في هذا النص، وحافظ على الأرقام والأسعار كما هي:\n{text_chunk[:3000]}",
             "parameters": {"max_new_tokens": 2000, "temperature": 0.1}
         }).encode()
         req = urllib.request.Request(
@@ -105,22 +101,7 @@ def call_falcon_arabic(text_chunk):
         log(f"Falcon-Arabic error: {e}")
     return text_chunk
 
-def fix_arabic_order(text):
-    # لو السطر عربي وبدأ برقم، ده معناهو معكوس من pdfplumber
-    # مثال: "12-قطعه رباط ضاغط بني" -> "رباط ضاغط بني 12-قطعه"
-    fixed = []
-    for line in text.split("\n"):
-        if is_arabic(line) and len(line.strip()) > 5:
-            # لو السطر فيهو عربي + رقم في الأول، جرب Falcon-Arabic
-            # للسرعة، بنصلح الترتيب البسيط: نفصل الأرقام والعربي
-            fixed.append(line)
-        else:
-            fixed.append(line)
-    return "\n".join(fixed)
-
-# ===== 3 - تنظيف بـ LlamaParse + Falcon =====
 def clean_with_free_ai(all_text, supplier):
-    # قسم لـ chunks
     chunks = []; cur = ""
     for line in all_text.split("\n"):
         if len(cur) + len(line) > 7000:
@@ -130,19 +111,14 @@ def clean_with_free_ai(all_text, supplier):
     log(f"Chunks: {len(chunks)}")
     all_items = []
     for i, ch in enumerate(chunks):
-        # لو الشانك فيهو عربي، صلحو بـ Falcon-Arabic المجاني
         if is_arabic(ch):
             log(f"Chunk {i+1} has Arabic, fixing with Falcon-Arabic...")
             ch = call_falcon_arabic(ch)
-            ch = fix_arabic_order(ch)
-        # بعدين نظف بـ LlamaParse Markdown - هو أصلاً مرتب كجدول
-        # نحول Markdown الجدول لـ items مباشرة
         items = parse_markdown_table(ch, supplier)
         if items:
             log(f"Chunk {i+1} markdown items: {len(items)}")
             all_items.extend(items)
         else:
-            # لو ما جدول، استخدم الطريقة العادية
             items2 = parse_ai_text(ch, supplier)
             log(f"Chunk {i+1} text items: {len(items2)}")
             all_items.extend(items2)
@@ -157,9 +133,6 @@ def parse_markdown_table(text, supplier):
         parts = [p.strip() for p in line.split("|")]
         parts = [p for p in parts if p != ""]
         if len(parts) < 3: continue
-        # LlamaParse بيطلع: | اسم | علمي | وحدة | سعر | صلاحية |
-        # أو: | # | اسم | علمي | وحدة | سعر | صلاحية |
-        # لو أول عمود رقم، شيلو
         if parts[0].isdigit():
             parts = parts[1:]
         if len(parts) < 4: continue
@@ -211,7 +184,7 @@ def delete_old(supplier):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_admin(update.effective_user.id):
-        await update.message.reply_text(f"أهلاً يا أدمن 👑\n\nبوت نهائي مجاني ⚡\nLlamaParse للجداول + Falcon-Arabic للعربي\nبدون اشتراك، بدون Groq، بدون Gemini\n\nارسل أي PDF وحأقراهو.")
+        await update.message.reply_text(f"أهلاً يا أدمن 👑\n\nبوت نهائي مجاني ⚡\nLlamaParse للجداول + Falcon-Arabic للعربي\n\nارسل أي PDF وحأقراهو.")
     else:
         await update.message.reply_text("أهلاً بيك 💊\nاكتب اسم الدواء.\nمثال: بنادول")
 
@@ -259,13 +232,11 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         f = await doc.get_file(); buf = io.BytesIO(); await f.download_to_memory(buf); pdf_bytes = buf.getvalue()
         all_text = ""
-        # 1 - جرب LlamaParse أول - متخصص جداول، مجاني
         if LLAMA_KEY:
             try:
                 all_text = call_llamaparse(pdf_bytes)
                 log(f"LlamaParse len: {len(all_text)}")
             except Exception as e: log(f"LlamaParse error: {e}")
-        # 2 - لو LlamaParse ما قرا، جرب pdfplumber
         if len(all_text.strip()) < 200:
             log("LlamaParse ضعيف، نجرب pdfplumber")
             try:
